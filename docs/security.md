@@ -8,7 +8,7 @@ Second Opinion is a local orchestration helper. It does not proxy prompts throug
 - Writes one managed skill file per selected agent.
 - Updates its own CLI file when `second-opinion update` downloads a newer published version.
 - Runs installed agent CLIs in non-interactive mode when asked.
-- Stores task metadata and logs under `~/.second-opinion/jobs/` so either local manager can show and steer delegated work.
+- Stores task metadata and logs under `~/.second-opinion/jobs/` so either local manager can show and steer delegated work. On macOS and Linux only your account can open `~/.second-opinion`.
 - Stores a small, public Artificial Analysis benchmark cache under `~/.second-opinion/cache/`. Benchmark fetches send no repository content, task text, credentials, or job metadata and require no API key.
 - Routes explicit `image` tasks through an image tool already exposed by a selected coding harness, attaches only the reference paths the user supplied, and verifies the requested workspace artifact before reporting success.
 - Opens an optional native Tk task-manager process for background tasks by default. `--manager terminal` uses a terminal window and `--manager none` opens nothing.
@@ -40,10 +40,22 @@ second-opinion uninstall --all
 
 `work` mode is the CLI default and may edit files. Use explicit `--mode consult` when the user wants a read-only review, plan, or risk analysis.
 
+Every consult prompt tells the agent not to edit files. What enforces that beyond the prompt is the agent's own CLI:
+
+| Agent | Consult flags | What they do |
+| --- | --- | --- |
+| Codex | `--sandbox read-only` | Codex's read-only sandbox. |
+| Claude Code | `--permission-mode plan` | Claude Code's plan mode. |
+| OpenCode | `--agent plan` | OpenCode's plan agent. |
+| Grok Build | `--sandbox read-only` | On Linux and macOS the system blocks writes outside `~/.grok` and the temp folders, so a workspace inside a temp folder is not protected. Grok refuses to start if it cannot apply the sandbox; Linux needs `bubblewrap`. On Windows there is no system-level block: Grok's own edit tools refuse, and commands need an approval that a `-p` run cannot give. |
+| Google Antigravity | none | **Refused.** Its `--sandbox` still lets shell commands write to the workspace, and recent versions approve workspace edits by default, so nothing but the prompt would keep it from editing. |
+
+`second-opinion image` always runs in work mode, because the agent has to save the image. Team workers follow the same rules as single tasks for the mode each one is given.
+
 Parallel `team` runs create multiple native harness processes. Give work-mode workers non-overlapping file or subsystem ownership. Second Opinion adds collision-avoidance instructions, but it cannot make arbitrary simultaneous edits conflict-free. Review strategies default to consult mode, and the parent agent remains responsible for synthesis and verification.
 
 The generated skill tells parent agents not to pass secrets and not to create recursive delegation chains unless explicitly requested.
 
-Steering messages and model changes are written only to the selected task record. A steering turn runs through the task's original native agent harness and its existing local authentication. Changing a model affects a future turn; it does not mutate a provider process already running. Stopping a task terminates its process group but does not revert workspace edits that the task already made.
+Steering messages and model changes are written only to the selected task record. A steering turn runs through the task's original native agent harness and its existing local authentication. Changing a model affects a future turn; it does not mutate a provider process already running. Stopping a task terminates its process group but does not revert workspace edits that the task already made. Second Opinion saves the start time of each worker and signals a process only if it still matches, so a process ID that the system has reused is left alone. Tasks started by versions before 1.7.1 have no saved start time; stopping one takes effect after its current turn.
 
 Image outputs must resolve inside the selected workspace and use a supported raster extension. Existing outputs are preserved unless `--force` is explicit. Reference files may live elsewhere because Codex and OpenCode support native attachment flags and some other harnesses support additional readable directories; Second Opinion passes only paths named on the command line. A successful image task must create or update the artifact and pass a small constant-memory file-signature check.

@@ -32,6 +32,18 @@ class RegistryTests(unittest.TestCase):
         module = load_cli_module()
         self.assertEqual({"codex", "claude", "opencode", "grok", "antigravity"}, set(module.AGENTS))
 
+    def test_each_skill_has_a_header_that_agents_can_read(self):
+        module = load_cli_module()
+        for agent in module.AGENTS.values():
+            with self.subTest(agent=agent.key):
+                lines = module.render_skill(agent).splitlines()
+                self.assertEqual(["---", "name: second-opinion"], lines[:2])
+                header = lines[1 : lines.index("---", 1)]
+                self.assertEqual(
+                    ["name", "description", "license", "compatibility"], [line.split(": ")[0] for line in header]
+                )
+                self.assertFalse([line for line in lines if line.startswith(" " * 8)])
+
     def test_each_skill_mentions_every_target(self):
         module = load_cli_module()
         for agent in module.AGENTS.values():
@@ -183,7 +195,7 @@ class CliCommandTests(unittest.TestCase):
             result = self.run_cli("status", "--json", home=Path(temp))
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
-            self.assertEqual(payload["version"], "1.7.0")
+            self.assertEqual(payload["version"], "1.7.1")
             self.assertIn("codex", payload["agents"])
             self.assertIn("antigravity", payload["agents"])
 
@@ -209,6 +221,18 @@ class CliCommandTests(unittest.TestCase):
         claude_result = self.run_cli("ask", "claude", "--mode", "consult", "--dry-run", "--", "review this")
         self.assertEqual(claude_result.returncode, 0, claude_result.stderr)
         self.assertIn("--permission-mode plan", claude_result.stdout)
+
+    def test_grok_consult_is_read_only_in_ask_and_team(self):
+        for trust in ((), ("--trust",)):
+            result = self.run_cli("ask", "grok", "--mode", "consult", *trust, "--dry-run", "--", "review this")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--sandbox read-only", result.stdout)
+            self.assertNotIn("--always-approve", result.stdout)
+        work = self.run_cli("ask", "grok", "--dry-run", "--", "implement this")
+        self.assertNotIn("--sandbox", work.stdout)
+        review = self.run_cli("team", "grok", "--count", "4", "--strategy", "review", "--dry-run", "--", "review this")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(review.stdout.count("--sandbox read-only"), 4)
 
     def test_claude_dry_run_uses_print_mode(self):
         result = self.run_cli("ask", "claude", "--dry-run", "--", "review this")
@@ -263,14 +287,35 @@ class CliCommandTests(unittest.TestCase):
         self.assertEqual(opencode_goal.returncode, 0, opencode_goal.stderr)
         self.assertIn("No native `/goal` command is configured", opencode_goal.stdout)
 
-    def test_antigravity_dry_run_uses_sandbox_and_print_timeout(self):
-        result = self.run_cli("ask", "antigravity", "--mode", "consult", "--dry-run", "--", "review this")
+    def test_antigravity_dry_run_uses_print_timeout(self):
+        result = self.run_cli("ask", "antigravity", "--dry-run", "--", "fix this")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("agy --print", result.stdout)
-        self.assertIn("--sandbox --print-timeout 5m0s", result.stdout)
-        self.assertIn("review this", result.stdout)
-        self.assertLess(result.stdout.index("--print"), result.stdout.index("review this"))
-        self.assertLess(result.stdout.index("review this"), result.stdout.index("--sandbox"))
+        self.assertLess(result.stdout.index("fix this"), result.stdout.index("--print-timeout 5m0s"))
+
+    def test_antigravity_is_never_used_for_read_only_work(self):
+        for command in (
+            ("ask", "antigravity", "--mode", "consult"),
+            ("team", "antigravity", "--count", "2", "--mode", "consult"),
+            ("team", "agy", "--count", "3", "--strategy", "review"),
+        ):
+            with self.subTest(command=command):
+                result = self.run_cli(*command, "--dry-run", "--", "review the Gemini setup")
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("", result.stdout)
+                self.assertIn("no read-only option", result.stderr)
+        module = load_cli_module()
+
+        def detected(*keys):
+            return {key: {"detected": key in keys} for key in module.AGENTS}
+
+        with mock.patch.object(module, "detect_agents", return_value=detected("antigravity", "opencode")):
+            task = "compare Google Gemini and Vertex"
+            self.assertEqual("antigravity", module.choose_target(None, task).key)
+            self.assertEqual("opencode", module.choose_target(None, task, mode="consult").key)
+        with mock.patch.object(module, "detect_agents", return_value=detected("antigravity")):
+            with self.assertRaisesRegex(SystemExit, "no read-only option"):
+                module.choose_target(None, "review", mode="consult")
 
     def test_antigravity_model_override_is_passed_after_prompt(self):
         result = self.run_cli("ask", "antigravity", "--model", "Gemini 3.5 Flash (Low)", "--dry-run", "--", "review this")
@@ -393,6 +438,26 @@ class CliCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(expected_flag, result.stdout)
                 self.assertIn(str(reference), result.stdout)
+
+    def test_the_prompt_is_not_read_as_another_reference(self):
+        # Codex's --image and Claude Code's --add-dir take every value up to the next option.
+        module = load_cli_module()
+        for key in ("codex", "claude"):
+            for prompt in ("Create a concept", "- one\n- two"):
+                command = module.command_for_agent(
+                    module.AGENTS[key], cwd=ROOT, mode="work", prompt=prompt, model=None, trust=False,
+                    attachments=[ROOT / "docs/images/second-opinion-task-manager.jpg"],
+                )
+                self.assertEqual(["--", prompt], command[-2:])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_other_accounts_cannot_open_the_task_folder(self):
+        module = load_cli_module()
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, SECOND_OPINION_HOME=temp):
+            folder = Path(temp) / ".second-opinion"
+            folder.mkdir(mode=0o755)
+            with module.job_file_lock("job"):
+                self.assertEqual(0o700, folder.stat().st_mode & 0o777)
 
     def test_image_output_must_stay_inside_workspace(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -539,7 +604,7 @@ class CliCommandTests(unittest.TestCase):
         self.assertIn("Deprecated and ignored", source)
         self.assertNotIn("TimeoutExpired", source)
         self.assertNotIn("subprocess.TimeoutExpired", source)
-        self.assertEqual(module.VERSION, "1.7.0")
+        self.assertEqual(module.VERSION, "1.7.1")
 
     def test_reasoning_effort_uses_each_native_harness_flag(self):
         cases = (

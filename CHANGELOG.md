@@ -13,6 +13,21 @@
 ### Changed
 
 - The internal CLI version advances from 1.6.1 to 1.7.0 so existing installations detect the native image-generation workflow.
+- The internal CLI version advances from 1.7.0 to 1.7.1 so existing installations detect the fixes below.
+- `second-opinion wait JOB_ID` exits 1 when the job failed, crashed, or was stopped. It used to exit 0, so scripts that relied on that need to check the result.
+
+### Fixed
+
+- Windows status checks no longer signal or stop detached workers; they read the process state through a read-only handle (#22).
+- A job whose worker process died mid-turn is reported as `crashed` instead of `finished` in `jobs`, JSON output, both task managers, `wait`, and team results. It can be retried like a failed job.
+- Stopping a job signals only the worker process it launched, never an unrelated process that was later given the same process ID. The same check keeps a reused ID from showing an old job as running.
+- Two managers that launch a worker for the same queued turn no longer take the job over from each other.
+- `second-opinion image --reference` no longer loses the prompt with Codex and Claude Code. Their attachment flags took the prompt as another file, so the task failed before it began.
+- Agents can read the header of the installed skill files again. It was indented, so its name and description were ignored. Run `second-opinion install` to rewrite them. The unused `allowed-tools` line is gone: your own permission rules decide which commands run, as before.
+- Task text, answers and logs in `~/.second-opinion` are closed to other accounts on the computer.
+- Grok Build consult runs now use Grok's `read-only` sandbox. Until now only the prompt asked Grok not to edit files.
+- Consult tasks for Google Antigravity are refused, and `auto` skips it for them: its CLI has no read-only option, so it could edit files. Teams with reviewers need another agent or `--mode work`.
+- The documentation says how each agent enforces consult mode.
 
 ## GitHub Release 1.0.1 — 2026-08-03
 

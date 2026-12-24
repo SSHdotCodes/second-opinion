@@ -1,6 +1,8 @@
+import argparse
 import contextlib
 import ctypes
 from ctypes import wintypes
+import io
 import json
 import os
 from pathlib import Path
@@ -106,6 +108,61 @@ class ProcessLivenessTests(unittest.TestCase):
                 "queued",
             )
 
+    def test_windows_start_time_uses_a_read_only_handle(self):
+        def fill_times(_handle, created, *_others):
+            created._obj.dwHighDateTime, created._obj.dwLowDateTime = 2, 7
+            return 1
+
+        with self.windows_probe() as (module, kernel32, _):
+            kernel32.GetProcessTimes.side_effect = fill_times
+            self.assertEqual(module.process_start_time(1234), str((2 << 32) + 7))
+            kernel32.OpenProcess.assert_called_once_with(0x1000, False, 1234)
+            kernel32.CloseHandle.assert_called_once_with(0x123456789)
+            kernel32.GetProcessTimes.side_effect = None
+            kernel32.GetProcessTimes.return_value = 0
+            self.assertIsNone(module.process_start_time(1234))
+        with self.windows_probe(handle=None, error=5) as (module, kernel32, _):
+            self.assertIsNone(module.process_start_time(1234))
+            kernel32.GetProcessTimes.assert_not_called()
+
+    def test_posix_start_time_reads_proc_on_linux_and_ps_elsewhere(self):
+        module = load_cli_module()
+        fake_os = mock.Mock(wraps=os)
+        fake_os.name = "posix"
+        fake_os.environ = {"TZ": "America/New_York"}
+        # The command name may contain spaces and parentheses.
+        stat = "1234 (odd) name (x) S " + " ".join(str(field) for field in range(4, 53))
+        with mock.patch.object(module, "os", fake_os):
+            with mock.patch.object(module.sys, "platform", "linux"), mock.patch.object(module, "Path") as path:
+                path.return_value.read_text.return_value = stat
+                self.assertEqual(module.process_start_time(1234), "22")
+                path.assert_called_once_with("/proc/1234/stat")
+                path.return_value.read_text.side_effect = FileNotFoundError()
+                self.assertIsNone(module.process_start_time(1234))
+            with mock.patch.object(module.sys, "platform", "darwin"), mock.patch.object(module.subprocess, "run") as run:
+                run.return_value.stdout = "Thu Dec 24  3:05:06 2026    \n"
+                self.assertEqual(module.process_start_time(1234), "Thu Dec 24 3:05:06 2026")
+                self.assertEqual(run.call_args.args[0], ["ps", "-o", "lstart=", "-p", "1234"])
+                self.assertEqual(run.call_args.kwargs["env"], {"LC_ALL": "C", "TZ": "UTC"})
+                run.return_value.stdout = ""
+                self.assertIsNone(module.process_start_time(1234))
+                run.side_effect = FileNotFoundError()
+                self.assertIsNone(module.process_start_time(1234))
+
+    def test_windows_record_write_waits_for_a_reader_to_close_the_file(self):
+        module = load_cli_module()
+        fake_os = mock.Mock(wraps=os)
+        fake_os.replace.side_effect = [PermissionError(), PermissionError(), None]
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(module, "os", fake_os), \
+                mock.patch.object(module.time, "sleep"):
+            fake_os.name = "nt"
+            module.atomic_write_json(Path(temp) / "job.json", {})
+            self.assertEqual(fake_os.replace.call_count, 3)
+            fake_os.name = "posix"
+            fake_os.replace.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                module.atomic_write_json(Path(temp) / "job.json", {})
+
     @unittest.skipUnless(os.name == "nt", "Exercises real Windows process handles")
     def test_real_windows_process_exiting_with_259_is_not_reported_alive(self):
         module = load_cli_module()
@@ -186,3 +243,145 @@ class ProcessLivenessTests(unittest.TestCase):
                     worker.kill()
                     worker.wait(timeout=10)
                 module.reap_detached_processes()
+
+
+class JobOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_cli_module()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        home = mock.patch.dict(os.environ, {"SECOND_OPINION_HOME": temp.name})
+        home.start()
+        self.addCleanup(home.stop)
+        # Holding the finished process keeps its PID from being reused on Windows.
+        self.exited = subprocess.Popen([sys.executable, "-c", ""])
+        self.exited.wait(timeout=10)
+
+    def save_job(self, job_id="job", **fields):
+        meta_path, log_path = self.module.job_paths(job_id)
+        job = {
+            "id": job_id, "agent": "codex", "agent_name": "Codex", "mode": "consult", "cwd": str(self.root),
+            "log_path": str(log_path), "task": "test", "state": "running", "worker_pid": self.exited.pid,
+            "turns": [{"id": "1", "status": "running"}], **fields,
+        }
+        self.module.atomic_write_json(meta_path, job)
+        log_path.write_text("LOG\n", encoding="utf-8")
+        return job
+
+    def wait(self, job_id="job"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.module.cmd_wait(argparse.Namespace(job_id=job_id, interval=0.01))
+        return code, out.getvalue(), err.getvalue()
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(CLI), *args], text=True, capture_output=True, timeout=20, check=False,
+        )
+
+    def test_wait_succeeds_only_for_a_finished_job(self):
+        for state, expected in (("finished", 0), ("failed", 1), ("stopped", 1), ("running", 1)):
+            with self.subTest(state=state):
+                self.save_job(state=state, worker_pid=self.exited.pid if state == "running" else None)
+                code, out, err = self.wait()
+                self.assertEqual(code, expected)
+                self.assertIn("LOG", out)
+                shown = "crashed" if state == "running" else state
+                self.assertEqual(err, "" if expected == 0 else f"Job {shown}: job\n")
+
+    def test_dead_worker_is_shown_as_crashed_everywhere(self):
+        self.save_job(team_id="team-1", role="tests", worker_index=1, worker_count=2)
+        self.save_job("done", state="finished", worker_pid=None, team_id="team-1", role="docs", worker_index=2, worker_count=2)
+        jobs = json.loads(self.run_cli("jobs", "--json").stdout)["jobs"]
+        self.assertEqual({job["id"]: job["status"] for job in jobs}, {"job": "crashed", "done": "finished"})
+        self.assertIn("job  crashed", self.run_cli("jobs").stdout)
+        self.assertEqual(json.loads(self.run_cli("jobs", "--running", "--json").stdout)["jobs"], [])
+        code, out, _ = self.wait("team-1")
+        self.assertEqual(code, 1)
+        self.assertIn("tests · Codex · crashed", out)
+        self.module.set_job_archived("job", True)
+        self.assertEqual({job["id"]: job["status"] for job in self.module.list_jobs()}["job"], "crashed")
+
+    def test_healthy_job_is_never_shown_as_crashed(self):
+        status = self.module.job_status
+        # Read while the turn ran, checked after the worker saved its result and exited.
+        stale = self.save_job()
+        self.save_job(state="finished", worker_pid=None, turns=[{"id": "1", "status": "finished"}])
+        self.assertEqual(status(stale), "finished")
+        # Relaunched: the new worker has not replaced the old PID yet.
+        self.assertEqual(status(self.save_job(state="launching")), "running")
+        self.assertEqual(status(self.save_job(state="launching", worker_pid=None)), "running")
+        # Between turns, and a message waiting for the next worker.
+        me, started = os.getpid(), self.module.process_start_time(os.getpid())
+        self.assertIsNotNone(started)
+        between = {"worker_pid": me, "worker_started": started, "turns": [{"status": "finished"}, {"status": "queued"}]}
+        self.assertEqual(status(self.save_job(state="queued", **between)), "running")
+        self.assertEqual(status(self.save_job(turns=[{"status": "finished"}, {"status": "queued"}])), "queued")
+        # A spare worker found nothing to run and left "running" behind.
+        for last in ("finished", "failed"):
+            self.assertEqual(status(self.save_job(worker_pid=None, turns=[{"status": last}])), last)
+
+    def test_jobs_saved_by_older_versions_still_load(self):
+        status = self.module.job_status
+        self.assertEqual(status({"pid": self.exited.pid}), "finished")
+        self.assertEqual(status({"pid": self.exited.pid, "state": "failed"}), "failed")
+        self.assertEqual(status({"pid": self.exited.pid, "state": "running"}), "crashed")
+        self.assertEqual(status({"pid": os.getpid(), "state": "running"}), "running")
+
+    def test_reused_pid_does_not_keep_a_job_running(self):
+        reused = {"worker_pid": os.getpid(), "worker_started": "another process"}
+        self.assertEqual(self.module.job_status(self.save_job(**reused)), "crashed")
+        self.assertEqual(self.module.job_status(self.save_job(state="stopped", **reused)), "stopped")
+
+    def test_stop_signals_only_the_worker_it_launched(self):
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"], **self.module.process_group_options()
+        )
+        try:
+            for identity in ({}, {"worker_started": None}, {"worker_started": "another process"}):
+                with self.subTest(identity=identity):
+                    self.save_job(worker_pid=other.pid, **identity)
+                    self.assertEqual(self.module.stop_job("job")["state"], "stopped")
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        other.wait(timeout=0.5)
+            self.save_job(worker_pid=other.pid, worker_started=self.module.process_start_time(other.pid))
+            self.module.stop_job("job")
+            self.assertNotEqual(other.wait(timeout=10), 0)
+            self.assertEqual(self.module.job_status(self.module.read_job("job")), "stopped")
+        finally:
+            if other.poll() is None:
+                other.kill()
+                other.wait(timeout=10)
+
+    def test_second_worker_leaves_a_live_worker_in_charge(self):
+        started = self.module.process_start_time(os.getpid())
+        turns = [{"id": "1", "status": "running"}, {"id": "2", "status": "queued", "command": [sys.executable, "-c", ""]}]
+        self.save_job(state="launching", worker_pid=os.getpid(), worker_started=started, turns=turns)
+        self.assertEqual(self.run_cli("_run-job", "job").returncode, 0)
+        job = self.module.read_job("job")
+        self.assertEqual((job["worker_pid"], job["worker_started"], job["state"]), (os.getpid(), started, "running"))
+        self.assertEqual(job["turns"], turns)
+
+    def test_worker_killed_mid_turn_is_reported_and_can_be_retried(self):
+        # The harness kills the worker that runs it, as a crash or the OOM killer would.
+        harness = (
+            "import json, os, signal, sys\n"
+            "os.kill(json.load(open(sys.argv[1], encoding='utf-8'))['worker_pid'], signal.SIGTERM)\n"
+        )
+        command = [sys.executable, "-c", harness, str(self.module.job_paths("job")[0])]
+        self.save_job(state="queued", worker_pid=None, turns=[{"id": "1", "status": "queued", "command": command}])
+        # Here `wait` launches the worker, so it must also notice that its own child died.
+        result = self.run_cli("wait", "job", "--interval", "0.05")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Job crashed: job", result.stderr)
+        with mock.patch.object(self.module, "command_for_agent", return_value=[sys.executable, "-c", "print('RETRIED')"]):
+            self.module.retry_job("job")
+        code, out, _ = self.wait()
+        for process in self.module.DETACHED_PROCESSES:
+            process.wait(timeout=10)
+        self.assertEqual(code, 0)
+        self.assertIn("RETRIED", out)
+        job = self.module.read_job("job")
+        self.assertEqual([turn["status"] for turn in job["turns"]], ["crashed", "finished"])
+        self.assertIsNone(job["worker_started"])
