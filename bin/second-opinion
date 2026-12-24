@@ -1331,6 +1331,18 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
             pass
 
 
+def read_job_file(path: Path) -> dict[str, object]:
+    for attempt in range(100):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            # The other side of atomic_write_json(): Windows refuses to open the file while a worker replaces it.
+            if os.name != "nt" or attempt == 99:
+                raise
+            time.sleep(0.02)
+    raise AssertionError("unreachable")
+
+
 @contextmanager
 def job_file_lock(job_id: str):
     """Serialize metadata edits between the manager and detached workers."""
@@ -1371,7 +1383,7 @@ def update_job(job_id: str, change: Callable[[dict[str, object]], None]) -> dict
     with job_file_lock(job_id):
         if not meta_path.exists():
             raise SystemExit(f"Unknown Second Opinion job: {job_id}")
-        job = json.loads(meta_path.read_text(encoding="utf-8"))
+        job = read_job_file(meta_path)
         change(job)
         job["updated_at"] = timestamp()
         atomic_write_json(meta_path, job)
@@ -1499,7 +1511,7 @@ def read_job(job_id: str) -> dict[str, object]:
     if not meta_path.exists():
         raise SystemExit(f"Unknown Second Opinion job: {job_id}")
     try:
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        return read_job_file(meta_path)
     except json.JSONDecodeError as error:
         raise SystemExit(f"Second Opinion job metadata is invalid: {job_id}") from error
 
@@ -1848,7 +1860,7 @@ def list_jobs(*, include_archived: bool = True) -> list[dict[str, object]]:
         return result
     for meta_path in sorted(root.glob("*.json"), reverse=True):
         try:
-            job = json.loads(meta_path.read_text(encoding="utf-8"))
+            job = read_job_file(meta_path)
         except (json.JSONDecodeError, OSError):
             continue
         if not include_archived and job.get("archived"):
