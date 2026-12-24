@@ -88,7 +88,7 @@ second-opinion jobs
 second-opinion wait JOB_ID
 ```
 
-The installed skills teach each agent to start subagents in the background by default. That lets the parent agent continue its own non-overlapping work while the subagent runs. Later, the parent runs `second-opinion wait JOB_ID` to collect the subagent output.
+The installed skills teach each agent to start subagents in the background by default. That lets the parent agent continue its own non-overlapping work while the subagent runs. Later, the parent runs `second-opinion wait JOB_ID` to collect the subagent output. `wait` exits 0 only if the job, or every worker of a team, finished successfully; it exits 1 if one failed, crashed, or was stopped.
 
 ## Native Image Creation
 
@@ -198,7 +198,7 @@ second-opinion tui   # interactive manager in the current terminal
 
 Both surfaces operate only on Second Opinion's records under `~/.second-opinion/jobs/` and provide the same core controls:
 
-- See active, queued, finished, failed, stopped, and archived tasks.
+- See active, queued, finished, failed, crashed, stopped, and archived tasks. A task is crashed when its worker process died before the turn ended; retry it like a failed one. The agent it had started may still be running, so check the workspace first.
 - Read live output without loading unbounded logs into memory. The native app renders headings, emphasis, lists, task lists, quotes, tables, code, and safe clickable web links as Markdown.
 - Send a steering message while a task is running; it queues behind the current turn.
 - Change the model and provider-native reasoning effort/variant passed to the task's next invocation. Leave either blank to use the provider default.

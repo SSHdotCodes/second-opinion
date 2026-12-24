@@ -780,6 +780,8 @@ def render_skill(agent: Agent) -> str:
            second-opinion wait JOB_ID
            ```
 
+           `wait` exits 0 only when the job, or every worker in a team, finished successfully. A job that failed, was stopped, or crashed (its worker process died mid-turn) exits non-zero; read the printed log before you retry or rely on it.
+
            The user can also run `second-opinion app` or `second-opinion tui` to inspect every Second Opinion task, send steering messages, change the model for future turns, stop/retry tasks, and archive completed work. Follow-up turns continue through the same target's native CLI harness.
 
         7. Work mode is the default. Use it for narrow implementation slices, and assign non-overlapping files:
@@ -1285,7 +1287,16 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
-        os.replace(temp_path, path)
+        for attempt in range(100):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                # Windows refuses the replace while a status check has the file open. A worker
+                # that gave up here would die without saving its result and look crashed.
+                if os.name != "nt" or attempt == 99:
+                    raise
+                time.sleep(0.02)
     finally:
         try:
             temp_path.unlink()
@@ -1389,6 +1400,72 @@ def is_process_running(pid: int) -> bool:
     return True
 
 
+def windows_process_start_time(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)
+        ):
+            return None
+        return str(created.dwHighDateTime << 32 | created.dwLowDateTime)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_start_time(pid: int) -> str | None:
+    """Return a value that tells a process apart from a later one with the same PID."""
+    try:
+        if os.name == "nt":
+            return windows_process_start_time(pid)
+        if sys.platform.startswith("linux"):
+            # Field 22, counted from after the command name, which may itself contain spaces or ")".
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            return stat.rpartition(")")[2].split()[19]
+        # macOS and BSD. Fix the locale and time zone so every caller reads the same text.
+        completed = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        return " ".join(completed.stdout.split()) or None
+    except (OSError, IndexError):
+        return None
+
+
+def is_worker_running(job: dict[str, object], *, confirmed: bool = False) -> bool:
+    """Check the job's saved worker. With `confirmed`, require proof that the PID was not reused."""
+    try:
+        pid = int(job.get("worker_pid", job.get("pid")) or 0)
+    except (TypeError, ValueError):
+        return False
+    if not is_process_running(pid):
+        return False
+    saved = job.get("worker_started")
+    current = process_start_time(pid) if saved else None
+    if current is None:
+        # Saved by an older version, or the system will not say when the process started.
+        return not confirmed
+    return current == saved
+
+
 def read_job(job_id: str) -> dict[str, object]:
     meta_path, _ = job_paths(job_id)
     if not meta_path.exists():
@@ -1399,25 +1476,41 @@ def read_job(job_id: str) -> dict[str, object]:
         raise SystemExit(f"Second Opinion job metadata is invalid: {job_id}") from error
 
 
-def job_status(job: dict[str, object]) -> str:
-    raw_pid = job.get("worker_pid", job.get("pid"))
-    if raw_pid:
-        try:
-            if is_process_running(int(raw_pid)):
-                return "running"
-        except (TypeError, ValueError):
-            pass
+def recorded_job_status(job: dict[str, object]) -> str:
+    if is_worker_running(job):
+        return "running"
     state = str(job.get("state", "finished"))
     if state == "launching":
         return "running"
     turns = job.get("turns", [])
-    if isinstance(turns, list) and any(
-        isinstance(turn, dict) and turn.get("status") == "queued" for turn in turns
-    ):
+    turn_states = [turn.get("status") for turn in turns if isinstance(turn, dict)] if isinstance(turns, list) else []
+    if "queued" in turn_states:
         return "queued"
-    if state in {"failed", "stopped", "finished"}:
+    if state == "running":
+        if not turn_states or "running" in turn_states:
+            return "crashed"
+        # The state and its turn are saved together, so no turn was cut off here: a second
+        # worker was launched, found nothing left to run, and exited.
+        state = str(turn_states[-1])
+    if state in {"failed", "stopped", "finished", "crashed"}:
         return state
     return "finished"
+
+
+def job_status(job: dict[str, object]) -> str:
+    while (status := recorded_job_status(job)) == "crashed":
+        # A worker saves its result before it exits, so a record read before that exit is out of
+        # date by now. Report a crash only when a read made after the worker died says the same.
+        try:
+            latest = read_job(str(job["id"]))
+        except (KeyError, SystemExit):
+            break
+        except OSError:
+            return "running"  # Windows can briefly refuse the read; the next check settles it.
+        if latest == job:
+            break
+        job = latest
+    return status
 
 
 def process_group_options(*, detach_console: bool = False) -> dict[str, object]:
@@ -1484,6 +1577,7 @@ def create_background_job(
         "id": job_id,
         "pid": None,
         "worker_pid": None,
+        "worker_started": None,
         "agent": agent.key,
         "agent_name": agent.display,
         "mode": mode,
@@ -1576,14 +1670,27 @@ def start_background_job(
 def run_job_worker(job_id: str) -> int:
     """Run queued turns using their provider-specific commands."""
     worker_pid = os.getpid()
+    worker_started = process_start_time(worker_pid)
 
     def mark_worker(job: dict[str, object]) -> None:
-        job["worker_pid"] = worker_pid
+        if is_worker_running(job, confirmed=True):
+            # Two managers can launch a worker for the same queued turn. The first one keeps the
+            # job; taking it over would hide the live worker and make the job look crashed.
+            if job.get("state") == "launching":
+                job["state"] = "running"
+            return
+        # The previous worker is gone, so a turn it left running was cut off.
+        for turn in job.get("turns", []):
+            if isinstance(turn, dict) and turn.get("status") == "running":
+                turn["status"] = "crashed"
         job["pid"] = worker_pid
+        job["worker_pid"] = worker_pid
+        job["worker_started"] = worker_started
         if not job.get("stop_requested"):
             job["state"] = "running"
 
-    update_job(job_id, mark_worker)
+    if update_job(job_id, mark_worker).get("worker_pid") != worker_pid:
+        return 0
     final_rc = 0
     while True:
         job = read_job(job_id)
@@ -1695,6 +1802,7 @@ def run_job_worker(job_id: str) -> int:
     def finish_worker(job: dict[str, object]) -> None:
         if job.get("worker_pid") == worker_pid:
             job["worker_pid"] = None
+            job["worker_started"] = None
         if job.get("pid") == worker_pid:
             job["pid"] = None
         if job.get("stop_requested"):
@@ -2153,9 +2261,6 @@ def set_job_archived(job_id: str, archived: bool) -> dict[str, object]:
 
 
 def stop_job(job_id: str) -> dict[str, object]:
-    job = read_job(job_id)
-    raw_pid = job.get("worker_pid", job.get("pid"))
-
     def mark_stopped(job_data: dict[str, object]) -> None:
         job_data["stop_requested"] = True
         job_data["state"] = "stopped"
@@ -2165,9 +2270,12 @@ def stop_job(job_id: str) -> dict[str, object]:
                 turn["finished_at"] = timestamp()
 
     updated = update_job(job_id, mark_stopped)
-    if raw_pid:
+    # Signal only a process proven to be this job's worker. Jobs saved before 1.7.1 have no start
+    # time to compare, and their PID may now belong to something else, so they are not signalled:
+    # a live worker of theirs sees stop_requested and stops after its current turn instead.
+    if is_worker_running(updated, confirmed=True):
         try:
-            pid = int(raw_pid)
+            pid = int(updated["worker_pid"])
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -2875,7 +2983,7 @@ def run_native_app(initial_job_id: str | None = None) -> int:
                 self.task_list.delete(0, "end")
                 for job in jobs:
                     status = str(job.get("status", "finished"))
-                    symbol = {"running": "●", "queued": "◌", "failed": "!", "stopped": "■"}.get(status, "✓")
+                    symbol = {"running": "●", "queued": "◌", "failed": "!", "crashed": "!", "stopped": "■"}.get(status, "✓")
                     task = " ".join(str(job.get("role") or job.get("task", "Untitled task")).split())
                     suffix = "  · archived" if job.get("archived") else ""
                     team = f" · {job.get('worker_index')}/{job.get('worker_count')}" if job.get("team_id") else ""
@@ -2927,6 +3035,7 @@ def run_native_app(initial_job_id: str | None = None) -> int:
                 "running": (colors["accent_dark"], colors["accent"]),
                 "queued": ("#383018", colors["warning"]),
                 "failed": ("#3b2028", colors["danger"]),
+                "crashed": ("#3b2028", colors["danger"]),
                 "stopped": ("#30282b", "#d6b2b7"),
                 "finished": ("#1d3042", "#9dc9ee"),
             }
@@ -3684,6 +3793,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             for job in team:
                 ensure_job_worker(job)
             time.sleep(args.interval)
+            reap_detached_processes()
             team = [job for job in list_jobs() if job.get("team_id") == args.job_id]
         for index, job in enumerate(sorted(team, key=lambda item: int(item.get("worker_index") or 0))):
             if index:
@@ -3697,16 +3807,20 @@ def cmd_wait(args: argparse.Namespace) -> int:
         return 0 if all(job_status(job) == "finished" for job in team) else 1
 
     job = read_job(args.job_id)
-    while job_status(job) in {"running", "queued"}:
+    while (status := job_status(job)) in {"running", "queued"}:
         job = ensure_job_worker(job)
         time.sleep(args.interval)
+        reap_detached_processes()
         job = read_job(args.job_id)
 
     log_path = Path(str(job["log_path"]))
     if log_path.exists():
         print(log_path.read_text(encoding="utf-8"), end="")
     else:
-        print(f"Job finished, but log file is missing: {log_path}")
+        print(f"Job {status}, but log file is missing: {log_path}")
+        return 1
+    if status != "finished":
+        print(f"Job {status}: {args.job_id}", file=sys.stderr)
         return 1
     return 0
 
@@ -3912,7 +4026,7 @@ def build_parser() -> argparse.ArgumentParser:
     jobs.add_argument("--team", help="Only show workers belonging to this team id.")
     jobs.set_defaults(func=cmd_jobs)
 
-    wait = sub.add_parser("wait", help="Wait for a background subagent job and print its log.")
+    wait = sub.add_parser("wait", help="Wait for a background job or team and print its log. Exits 0 only if it finished successfully.")
     wait.add_argument("job_id", help="Job id or team id returned by a background run.")
     wait.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds.")
     wait.set_defaults(func=cmd_wait)
