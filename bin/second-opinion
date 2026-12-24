@@ -134,7 +134,8 @@ AGENTS: dict[str, Agent] = {
         compatibility="grok-build",
         aliases=("grok-build", "xai", "xai-grok"),
         strengths="Fast broad exploration, implementation spikes, parallel decomposition, and xAI/Grok-specific work.",
-        consult_args=("--no-auto-update",),
+        # Grok enforces this profile itself and refuses to start if it cannot (Linux needs bubblewrap).
+        consult_args=("--no-auto-update", "--sandbox", "read-only"),
         work_args=("--no-auto-update",),
     ),
     "antigravity": Agent(
@@ -1167,7 +1168,8 @@ def command_for_agent(
         return cmd
 
     if agent.key == "grok":
-        cmd = [exe, "--no-auto-update", "--cwd", str(cwd), "--output-format", "plain"]
+        args = list(agent.work_args if mode == "work" else agent.consult_args)
+        cmd = [exe, *args, "--cwd", str(cwd), "--output-format", "plain"]
         if model:
             cmd.extend(["--model", model])
         if reasoning:

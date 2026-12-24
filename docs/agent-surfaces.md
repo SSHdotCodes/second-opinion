@@ -64,7 +64,7 @@ The manager never embeds into an agent application. It stays idle except for a s
 
 `work` is the default. It is for narrow implementation slices and may edit files, so the parent agent should assign non-overlapping files and verify the subagent's result before integrating it.
 
-`consult` is available with `--mode consult`. It tells the target agent to inspect and report without changing files and uses the safest available CLI policy.
+`consult` is available with `--mode consult`. It tells the target agent to inspect and report without changing files and uses the safest available CLI policy. Antigravity has no documented read-only policy, so there it rests on the prompt alone; see [the security model](security.md#delegation-safety).
 
 ## Goal Mode
 

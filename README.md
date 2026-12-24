@@ -185,6 +185,8 @@ Set `SECOND_OPINION_MANAGER=app|terminal|none` to change the default without mod
 
 Use `work` mode by default. Work mode may edit files and should be assigned carefully so two agents do not edit the same files at the same time. Use explicit `--mode consult` for read-only review, planning, or risk analysis.
 
+How firmly consult mode is held read-only depends on the agent. Codex and Grok Build run in their own `read-only` sandbox, and Claude Code and OpenCode use their plan mode or agent. On Linux, Grok Build needs `bubblewrap` for its sandbox and refuses to start without it. Google Antigravity documents no read-only option for `agy --print`, so its consult mode relies on the prompt alone and it can still edit files. See [the security model](docs/security.md#delegation-safety).
+
 ## Task Manager
 
 Open either manager at any time:

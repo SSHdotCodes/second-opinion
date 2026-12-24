@@ -210,6 +210,18 @@ class CliCommandTests(unittest.TestCase):
         self.assertEqual(claude_result.returncode, 0, claude_result.stderr)
         self.assertIn("--permission-mode plan", claude_result.stdout)
 
+    def test_grok_consult_is_read_only_in_ask_and_team(self):
+        for trust in ((), ("--trust",)):
+            result = self.run_cli("ask", "grok", "--mode", "consult", *trust, "--dry-run", "--", "review this")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--sandbox read-only", result.stdout)
+            self.assertNotIn("--always-approve", result.stdout)
+        work = self.run_cli("ask", "grok", "--dry-run", "--", "implement this")
+        self.assertNotIn("--sandbox", work.stdout)
+        review = self.run_cli("team", "grok", "--count", "4", "--strategy", "review", "--dry-run", "--", "review this")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        self.assertEqual(review.stdout.count("--sandbox read-only"), 4)
+
     def test_claude_dry_run_uses_print_mode(self):
         result = self.run_cli("ask", "claude", "--dry-run", "--", "review this")
         self.assertEqual(result.returncode, 0, result.stderr)
