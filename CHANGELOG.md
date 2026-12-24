@@ -26,7 +26,8 @@
 - Agents can read the header of the installed skill files again. It was indented, so its name and description were ignored. Run `second-opinion install` to rewrite them. The unused `allowed-tools` line is gone: your own permission rules decide which commands run, as before.
 - Task text, answers and logs in `~/.second-opinion` are closed to other accounts on the computer.
 - Grok Build consult runs now use Grok's `read-only` sandbox. Until now only the prompt asked Grok not to edit files.
-- The documentation says which agents enforce consult mode, and that Google Antigravity does not.
+- Consult tasks for Google Antigravity are refused, and `auto` skips it for them: its CLI has no read-only option, so it could edit files. Teams with reviewers need another agent or `--mode work`.
+- The documentation says how each agent enforces consult mode.
 
 ## GitHub Release 1.0.1 — 2026-08-03
 

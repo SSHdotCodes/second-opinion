@@ -287,14 +287,35 @@ class CliCommandTests(unittest.TestCase):
         self.assertEqual(opencode_goal.returncode, 0, opencode_goal.stderr)
         self.assertIn("No native `/goal` command is configured", opencode_goal.stdout)
 
-    def test_antigravity_dry_run_uses_sandbox_and_print_timeout(self):
-        result = self.run_cli("ask", "antigravity", "--mode", "consult", "--dry-run", "--", "review this")
+    def test_antigravity_dry_run_uses_print_timeout(self):
+        result = self.run_cli("ask", "antigravity", "--dry-run", "--", "fix this")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("agy --print", result.stdout)
-        self.assertIn("--sandbox --print-timeout 5m0s", result.stdout)
-        self.assertIn("review this", result.stdout)
-        self.assertLess(result.stdout.index("--print"), result.stdout.index("review this"))
-        self.assertLess(result.stdout.index("review this"), result.stdout.index("--sandbox"))
+        self.assertLess(result.stdout.index("fix this"), result.stdout.index("--print-timeout 5m0s"))
+
+    def test_antigravity_is_never_used_for_read_only_work(self):
+        for command in (
+            ("ask", "antigravity", "--mode", "consult"),
+            ("team", "antigravity", "--count", "2", "--mode", "consult"),
+            ("team", "agy", "--count", "3", "--strategy", "review"),
+        ):
+            with self.subTest(command=command):
+                result = self.run_cli(*command, "--dry-run", "--", "review the Gemini setup")
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual("", result.stdout)
+                self.assertIn("no read-only option", result.stderr)
+        module = load_cli_module()
+
+        def detected(*keys):
+            return {key: {"detected": key in keys} for key in module.AGENTS}
+
+        with mock.patch.object(module, "detect_agents", return_value=detected("antigravity", "opencode")):
+            task = "compare Google Gemini and Vertex"
+            self.assertEqual("antigravity", module.choose_target(None, task).key)
+            self.assertEqual("opencode", module.choose_target(None, task, mode="consult").key)
+        with mock.patch.object(module, "detect_agents", return_value=detected("antigravity")):
+            with self.assertRaisesRegex(SystemExit, "no read-only option"):
+                module.choose_target(None, "review", mode="consult")
 
     def test_antigravity_model_override_is_passed_after_prompt(self):
         result = self.run_cli("ask", "antigravity", "--model", "Gemini 3.5 Flash (Low)", "--dry-run", "--", "review this")

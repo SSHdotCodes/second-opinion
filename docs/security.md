@@ -48,9 +48,9 @@ Every consult prompt tells the agent not to edit files. What enforces that beyon
 | Claude Code | `--permission-mode plan` | Claude Code's plan mode. |
 | OpenCode | `--agent plan` | OpenCode's plan agent. |
 | Grok Build | `--sandbox read-only` | On Linux and macOS the system blocks writes outside `~/.grok` and the temp folders, so a workspace inside a temp folder is not protected. Grok refuses to start if it cannot apply the sandbox; Linux needs `bubblewrap`. On Windows there is no system-level block: Grok's own edit tools refuse, and commands need an approval that a `-p` run cannot give. |
-| Google Antigravity | `--sandbox` | **Not read-only.** This sandbox covers shell commands and still lets them write to the workspace, and recent versions approve workspace edits by default. Only the prompt asks it not to edit. |
+| Google Antigravity | none | **Refused.** Its `--sandbox` still lets shell commands write to the workspace, and recent versions approve workspace edits by default, so nothing but the prompt would keep it from editing. |
 
-Use another agent when a consult run must not change files. `second-opinion image` always runs in work mode, because the agent has to save the image. Team workers follow the same rules as single tasks for the mode each one is given.
+`second-opinion image` always runs in work mode, because the agent has to save the image. Team workers follow the same rules as single tasks for the mode each one is given.
 
 Parallel `team` runs create multiple native harness processes. Give work-mode workers non-overlapping file or subsystem ownership. Second Opinion adds collision-avoidance instructions, but it cannot make arbitrary simultaneous edits conflict-free. Review strategies default to consult mode, and the parent agent remains responsible for synthesis and verification.
 

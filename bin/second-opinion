@@ -85,7 +85,7 @@ class Agent:
     compatibility: str
     aliases: tuple[str, ...]
     strengths: str
-    consult_args: tuple[str, ...]
+    consult_args: tuple[str, ...] | None  # None: its CLI cannot be held to read-only, so consult mode is refused
     work_args: tuple[str, ...]
     goal_command: str | None = None
 
@@ -146,7 +146,7 @@ AGENTS: dict[str, Agent] = {
         compatibility="google-antigravity",
         aliases=("agy", "google", "google-antigravity", "gemini-antigravity"),
         strengths="Google/Gemini ecosystem work, model-aware analysis, asynchronous agent workflows, and broad project orchestration.",
-        consult_args=("--print", "--sandbox", "--print-timeout", "5m0s"),
+        consult_args=None,
         work_args=("--print", "--print-timeout", "5m0s"),
         goal_command="/goal {goal}",
     ),
@@ -777,7 +777,7 @@ def render_skill(agent: Agent) -> str:
         1. Run `second-opinion status --json` to see which agent CLIs and skill files are available. If routing cost or capability is uncertain, use the keyless `second-opinion benchmarks ... --json` tool above.
         2. Think through whether a second perspective is useful: architecture uncertainty, risky patches, security review, broad exploration, provider/model-specific behavior, or a narrow implementation slice. If it is not useful, continue directly.
         3. Choose a target that is not `{agent.key}` unless the user explicitly asks for a same-agent fresh-context pass or no other agent is available.
-        4. Start subagents in the background so you and the subagent can work at the same time. The CLI default mode is `work`, which may edit files. Use explicit `--mode consult` for read-only review, planning, or risk analysis:
+        4. Start subagents in the background so you and the subagent can work at the same time. The CLI default mode is `work`, which may edit files. Use explicit `--mode consult` for read-only review, planning, or risk analysis (not available for `antigravity`, whose CLI has no read-only option):
 
            ```bash
            second-opinion ask auto --from {agent.key} --cwd "$PWD" --mode consult --background -- "Review the current approach and call out risks."
@@ -933,11 +933,23 @@ def interactive_targets() -> list[str]:
     return [resolve_agent(part).key for part in parts]
 
 
-def choose_target(caller: str | None, task: str, include_self: bool = False) -> Agent:
+def require_mode(agent: Agent, mode: str) -> None:
+    if mode == "consult" and agent.consult_args is None:
+        raise SystemExit(
+            f"{agent.display} cannot run in consult mode: its CLI has no read-only option, so it could edit files. "
+            "Choose another agent, or use `--mode work` if it may edit."
+        )
+
+
+def choose_target(caller: str | None, task: str, include_self: bool = False, mode: str = "work") -> Agent:
     detected = detect_agents()
     available = [key for key, info in detected.items() if info["detected"]]
     if not available:
         raise SystemExit("No supported agent CLI was found on PATH. Run `second-opinion status` for details.")
+    if mode == "consult":
+        if len(available) == 1:
+            require_mode(AGENTS[available[0]], mode)
+        available = [key for key in available if AGENTS[key].consult_args is not None]
 
     caller_key = resolve_agent(caller).key if caller else None
     candidates = [key for key in available if include_self or key != caller_key]
@@ -1142,6 +1154,7 @@ def command_for_agent(
     reasoning: str | None = None,
     attachments: Iterable[Path] = (),
 ) -> list[str]:
+    require_mode(agent, mode)
     exe = shutil.which(agent.command) or agent.command
     model = normalize_model_for_agent(agent, model)
     attachment_paths = [Path(path).expanduser().resolve() for path in attachments]
@@ -2344,7 +2357,7 @@ def create_managed_task(
     if not cwd.exists():
         raise SystemExit(f"Working directory does not exist: {cwd}")
     routing_caller = caller if caller and caller in AGENTS else None
-    agent = choose_target(routing_caller, task) if target == "auto" else resolve_agent(target)
+    agent = choose_target(routing_caller, task, mode=mode) if target == "auto" else resolve_agent(target)
     if not shutil.which(agent.command):
         raise SystemExit(f"{agent.display} CLI not found on PATH as `{agent.command}`.")
     prompt = build_prompt(caller, mode, task)
@@ -3632,13 +3645,16 @@ def cmd_image(args: argparse.Namespace) -> int:
 
 def create_parallel_team(args: argparse.Namespace, task: str, cwd: Path) -> tuple[str, list[str]]:
     target_name = args.target or "auto"
+    assignments = team_assignments(args.strategy, args.count, args.role, args.mode)
+    # Before any worker starts: one of them may need consult mode.
+    strictest = "consult" if any(mode == "consult" for _, mode, _ in assignments) else "work"
     if target_name == "auto":
-        agent = choose_target(args.caller, task, include_self=args.include_self)
+        agent = choose_target(args.caller, task, include_self=args.include_self, mode=strictest)
     else:
         agent = resolve_agent(target_name)
+    require_mode(agent, strictest)
     if not shutil.which(agent.command) and not args.dry_run:
         raise SystemExit(f"{agent.display} CLI not found on PATH as `{agent.command}`.")
-    assignments = team_assignments(args.strategy, args.count, args.role, args.mode)
     team_id = "team-" + time.strftime("%Y%m%d-%H%M%S") + f"-{uuid.uuid4().hex[:6]}"
     team_name = args.name or " ".join(task.split())[:72]
     job_ids: list[str] = []
@@ -3717,9 +3733,10 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     target_name = args.target or "auto"
     if target_name == "auto":
-        agent = choose_target(args.caller, task, include_self=args.include_self)
+        agent = choose_target(args.caller, task, include_self=args.include_self, mode=args.mode)
     else:
         agent = resolve_agent(target_name)
+    require_mode(agent, args.mode)
 
     if not shutil.which(agent.command) and not args.dry_run:
         raise SystemExit(f"{agent.display} CLI not found on PATH as `{agent.command}`.")
