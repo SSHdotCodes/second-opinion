@@ -13,6 +13,17 @@
 ### Changed
 
 - The internal CLI version advances from 1.6.1 to 1.7.0 so existing installations detect the native image-generation workflow.
+- The internal CLI version advances from 1.7.0 to 1.7.1 so existing installations detect the fixes below.
+- `second-opinion wait JOB_ID` exits 1 when the job failed, crashed, or was stopped. It used to exit 0, so scripts that relied on that need to check the result.
+
+### Fixed
+
+- Windows status checks no longer signal or stop detached workers; they read the process state through a read-only handle (#22).
+- A job whose worker process died mid-turn is reported as `crashed` instead of `finished` in `jobs`, JSON output, both task managers, `wait`, and team results. It can be retried like a failed job.
+- Stopping a job signals only the worker process it launched, never an unrelated process that was later given the same process ID. The same check keeps a reused ID from showing an old job as running.
+- Two managers that launch a worker for the same queued turn no longer take the job over from each other.
+- Grok Build consult runs now use Grok's `read-only` sandbox. Until now only the prompt asked Grok not to edit files.
+- The documentation says which agents enforce consult mode, and that Google Antigravity does not.
 
 ## GitHub Release 1.0.1 — 2026-08-03
 
