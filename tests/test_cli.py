@@ -32,6 +32,18 @@ class RegistryTests(unittest.TestCase):
         module = load_cli_module()
         self.assertEqual({"codex", "claude", "opencode", "grok", "antigravity"}, set(module.AGENTS))
 
+    def test_each_skill_has_a_header_that_agents_can_read(self):
+        module = load_cli_module()
+        for agent in module.AGENTS.values():
+            with self.subTest(agent=agent.key):
+                lines = module.render_skill(agent).splitlines()
+                self.assertEqual(["---", "name: second-opinion"], lines[:2])
+                header = lines[1 : lines.index("---", 1)]
+                self.assertEqual(
+                    ["name", "description", "license", "compatibility"], [line.split(": ")[0] for line in header]
+                )
+                self.assertFalse([line for line in lines if line.startswith(" " * 8)])
+
     def test_each_skill_mentions_every_target(self):
         module = load_cli_module()
         for agent in module.AGENTS.values():
@@ -405,6 +417,26 @@ class CliCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(expected_flag, result.stdout)
                 self.assertIn(str(reference), result.stdout)
+
+    def test_the_prompt_is_not_read_as_another_reference(self):
+        # Codex's --image and Claude Code's --add-dir take every value up to the next option.
+        module = load_cli_module()
+        for key in ("codex", "claude"):
+            for prompt in ("Create a concept", "- one\n- two"):
+                command = module.command_for_agent(
+                    module.AGENTS[key], cwd=ROOT, mode="work", prompt=prompt, model=None, trust=False,
+                    attachments=[ROOT / "docs/images/second-opinion-task-manager.jpg"],
+                )
+                self.assertEqual(["--", prompt], command[-2:])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_other_accounts_cannot_open_the_task_folder(self):
+        module = load_cli_module()
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, SECOND_OPINION_HOME=temp):
+            folder = Path(temp) / ".second-opinion"
+            folder.mkdir(mode=0o755)
+            with module.job_file_lock("job"):
+                self.assertEqual(0o700, folder.stat().st_mode & 0o777)
 
     def test_image_output_must_stay_inside_workspace(self):
         with tempfile.TemporaryDirectory() as temp:

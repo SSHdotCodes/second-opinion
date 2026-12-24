@@ -22,6 +22,9 @@
 - A job whose worker process died mid-turn is reported as `crashed` instead of `finished` in `jobs`, JSON output, both task managers, `wait`, and team results. It can be retried like a failed job.
 - Stopping a job signals only the worker process it launched, never an unrelated process that was later given the same process ID. The same check keeps a reused ID from showing an old job as running.
 - Two managers that launch a worker for the same queued turn no longer take the job over from each other.
+- `second-opinion image --reference` no longer loses the prompt with Codex and Claude Code. Their attachment flags took the prompt as another file, so the task failed before it began.
+- Agents can read the header of the installed skill files again. It was indented, so its name and description were ignored. Run `second-opinion install` to rewrite them. The unused `allowed-tools` line is gone: your own permission rules decide which commands run, as before.
+- Task text, answers and logs in `~/.second-opinion` are closed to other accounts on the computer.
 - Grok Build consult runs now use Grok's `read-only` sandbox. Until now only the prompt asked Grok not to edit files.
 - The documentation says which agents enforce consult mode, and that Google Antigravity does not.
 

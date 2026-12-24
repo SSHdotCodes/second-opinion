@@ -176,6 +176,17 @@ def home_dir() -> Path:
     return Path(override).expanduser() if override else Path.home()
 
 
+def secure_state_dir() -> None:
+    """Task text, answers and logs are private: keep other accounts on this computer out of their folder."""
+    path = home_dir() / ".second-opinion"
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt" and path.stat().st_mode & 0o077:
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
 def base_url_from_env() -> str:
     return os.environ.get("SECOND_OPINION_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
 
@@ -701,14 +712,17 @@ def example_work_target(agent: Agent) -> str:
 
 
 def render_skill(agent: Agent) -> str:
-    claude_tools = "\nallowed-tools: Bash(second-opinion *)" if agent.key == "claude" else ""
+    def block(text: str) -> str:
+        """Indent text of several lines like the template, or dedent() finds no common indent to remove."""
+        return text.strip().replace("\n", "\n        ")
+
     return dedent(
         f"""\
         ---
         name: second-opinion
         description: Orchestrate parallel coding-agent worker teams, implementation tasks, reviews, and investigations through each provider's native harness with steerable task management.
         license: MIT
-        compatibility: {agent.compatibility}{claude_tools}
+        compatibility: {agent.compatibility}
         ---
 
         {MARKER}
@@ -806,11 +820,11 @@ def render_skill(agent: Agent) -> str:
 
         ## Target Selection
 
-        {render_target_notes()}
+        {block(render_target_notes())}
 
         Practical routing tips:
 
-        {render_routing_tips()}
+        {block(render_routing_tips())}
 
         `auto` uses these hints and excludes the calling agent when possible. Use an explicit target when the user asks for a specific agent. Prefer capability fit over model branding.
 
@@ -1140,7 +1154,7 @@ def command_for_agent(
             cmd.extend(["--model", model])
         if reasoning:
             cmd.extend(["--config", f"model_reasoning_effort={reasoning}"])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])  # --image takes every value up to the next option, so it would take the prompt too
         return cmd
 
     if agent.key == "claude":
@@ -1152,7 +1166,7 @@ def command_for_agent(
             cmd.extend(["--model", model])
         if reasoning:
             cmd.extend(["--effort", reasoning])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])  # likewise for --add-dir
         return cmd
 
     if agent.key == "opencode":
@@ -1307,6 +1321,7 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
 @contextmanager
 def job_file_lock(job_id: str):
     """Serialize metadata edits between the manager and detached workers."""
+    secure_state_dir()
     root = jobs_dir()
     root.mkdir(parents=True, exist_ok=True)
     lock_path = root / f"{job_id}.lock"
@@ -1566,6 +1581,7 @@ def create_background_job(
     artifact_path: Path | None = None,
     reference_paths: Iterable[Path] = (),
 ) -> tuple[str, int]:
+    secure_state_dir()
     root = jobs_dir()
     root.mkdir(parents=True, exist_ok=True)
     job_id = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{agent.key}-{uuid.uuid4().hex[:6]}"
@@ -2398,7 +2414,7 @@ def launch_native_app(job_id: str | None = None) -> tuple[bool, str]:
             pass
 
     log_path = home_dir() / ".second-opinion" / "app.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    secure_state_dir()
     log_file = log_path.open("a", encoding="utf-8")
     cmd = [gui_python_executable(), str(script_path()), "_app"]
     if job_id:

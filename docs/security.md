@@ -8,7 +8,7 @@ Second Opinion is a local orchestration helper. It does not proxy prompts throug
 - Writes one managed skill file per selected agent.
 - Updates its own CLI file when `second-opinion update` downloads a newer published version.
 - Runs installed agent CLIs in non-interactive mode when asked.
-- Stores task metadata and logs under `~/.second-opinion/jobs/` so either local manager can show and steer delegated work.
+- Stores task metadata and logs under `~/.second-opinion/jobs/` so either local manager can show and steer delegated work. On macOS and Linux only your account can open `~/.second-opinion`.
 - Stores a small, public Artificial Analysis benchmark cache under `~/.second-opinion/cache/`. Benchmark fetches send no repository content, task text, credentials, or job metadata and require no API key.
 - Routes explicit `image` tasks through an image tool already exposed by a selected coding harness, attaches only the reference paths the user supplied, and verifies the requested workspace artifact before reporting success.
 - Opens an optional native Tk task-manager process for background tasks by default. `--manager terminal` uses a terminal window and `--manager none` opens nothing.
