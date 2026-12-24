@@ -19,6 +19,7 @@
 ### Fixed
 
 - Windows status checks no longer signal or stop detached workers; they read the process state through a read-only handle (#22).
+- On Windows, `jobs` and `wait` no longer fail when they read a job at the moment its worker saves it.
 - A job whose worker process died mid-turn is reported as `crashed` instead of `finished` in `jobs`, JSON output, both task managers, `wait`, and team results. It can be retried like a failed job.
 - Stopping a job signals only the worker process it launched, never an unrelated process that was later given the same process ID. The same check keeps a reused ID from showing an old job as running.
 - Two managers that launch a worker for the same queued turn no longer take the job over from each other.

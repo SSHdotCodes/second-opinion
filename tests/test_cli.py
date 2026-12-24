@@ -459,6 +459,26 @@ class CliCommandTests(unittest.TestCase):
             with module.job_file_lock("job"):
                 self.assertEqual(0o700, folder.stat().st_mode & 0o777)
 
+    def test_a_job_file_that_is_being_replaced_is_read_again(self):
+        module = load_cli_module()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "job.json"
+            path.write_text('{"id": "job"}', encoding="utf-8")
+            read, busy = Path.read_text, [PermissionError(13, "Permission denied")] * 3
+
+            def read_text(self, *args, **kwargs):
+                if busy:
+                    raise busy.pop()
+                return read(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", read_text):
+                with mock.patch.object(module.os, "name", "nt"):
+                    self.assertEqual({"id": "job"}, module.read_job_file(path))
+                busy.append(PermissionError(13, "Permission denied"))
+                with mock.patch.object(module.os, "name", "posix"):
+                    with self.assertRaises(PermissionError):  # elsewhere it means what it says
+                        module.read_job_file(path)
+
     def test_image_output_must_stay_inside_workspace(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp) / "workspace"
